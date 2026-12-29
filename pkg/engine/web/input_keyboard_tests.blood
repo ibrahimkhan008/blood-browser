@@ -428,3 +428,48 @@ test "insertText fits the remaining UTF-16 budget after replacing a selection" {
     assert p.evaluate("!z.validity.tooLong && z.checkValidity()")? == "true"
     assert p.evaluate("z.removeAttribute('maxlength');z.setAttribute('minlength','5');!z.validity.tooShort && z.checkValidity()")? == "true"
 }
+
+test "input: range Home End and Page keys change the value and fire events" {
+    let p = input_page("<input id=x type=range min=0 max=10 value=5>")?
+    defer p.close()
+    let _ = p.evaluate("var seen=[];x.oninput=()=>seen.push('input');x.onchange=()=>seen.push('change');x.focus()")?
+    p.press("ArrowRight")?
+    assert p.evaluate("x.value")? == r#""6""#
+    p.press("Home")?
+    assert p.evaluate("x.value")? == r#""0""#
+    p.press("Home")?
+    p.press("PageDown")?
+    p.press("End")?
+    assert p.evaluate("x.value")? == r#""10""#
+    p.press("End")?
+    p.press("PageUp")?
+    p.press("PageDown")?
+    assert p.evaluate("x.value")? == r#""9""#
+    p.press("PageUp")?
+    assert p.evaluate("[x.value,seen]")? == r#"["10",["input","change","input","change","input","change","input","change","input","change"]]"#
+    let _ = p.evaluate("x.onkeydown=e=>e.preventDefault()")?
+    p.press("Home")?
+    assert p.evaluate("[x.value,seen.length]")? == r#"["10",10]"#
+}
+
+test "input: range Page keys respect the range span and step" {
+    let p = input_page("<input id=x type=range min=-20 max=80 value=30><input id=y type=range min=0 max=11 step=3 value=6><input id=z type=range step=any value=50>")?
+    defer p.close()
+    let _ = p.evaluate("x.focus()")?
+    p.press("PageUp")?
+    assert p.evaluate("x.value")? == r#""40""#
+    p.press("PageDown")?
+    assert p.evaluate("x.value")? == r#""30""#
+    let _ = p.evaluate("y.focus()")?
+    p.press("PageUp")?
+    assert p.evaluate("y.value")? == r#""9""#
+    p.press("End")?
+    assert p.evaluate("y.value")? == r#""9""#
+    p.press("PageDown")?
+    assert p.evaluate("y.value")? == r#""6""#
+    let _ = p.evaluate("z.focus()")?
+    p.press("PageUp")?
+    assert p.evaluate("z.value")? == r#""60""#
+    p.press("PageDown")?
+    assert p.evaluate("z.value")? == r#""50""#
+}

@@ -362,7 +362,10 @@ priv fn control_key(mut rt: js.Runtime, n: base.NodeId, typ: str, k: KeyStroke) 
             synthetic_click(mut rt, to, true)
             return
         }
-    } else if typ == "range" && (on || back) { step_input(mut rt, n, k.key is "ArrowUp" | "ArrowRight") }
+    } else if typ == "range" {
+        if on || back { step_input(mut rt, n, k.key is "ArrowUp" | "ArrowRight") }
+        else if k.key is "Home" | "End" | "PageUp" | "PageDown" { range_extra_key(mut rt, n, k.key) }
+    }
 }
 
 priv fn step_input(mut rt: js.Runtime, n: base.NodeId, up: bool) {
@@ -370,6 +373,33 @@ priv fn step_input(mut rt: js.Runtime, n: base.NodeId, up: bool) {
     let old = HTMLInputElement_value(rt, n)
     if up { HTMLInputElement_step_up(mut rt, n, 1) catch { js.Throw { .. } => return } }
     else { HTMLInputElement_step_down(mut rt, n, 1) catch { js.Throw { .. } => return } }
+    if HTMLInputElement_value(rt, n) != old { input_changed(mut rt, n) }
+}
+
+priv fn range_extra_key(mut rt: js.Runtime, n: base.NodeId, key: str) {
+    if has_html(rt.host.doc, n, "readonly") { return }
+    let lo = input_num(ha(rt.host.doc, n, "min"))
+    let hi = input_num(ha(rt.host.doc, n, "max"))
+    if !lo.is_finite() { lo = 0.0 }
+    if !hi.is_finite() { hi = 100.0 }
+    if hi <= lo { return }
+
+    let old = HTMLInputElement_value(rt, n)
+    let cur = input_num(old)
+    // A page changes one tenth of the range, but never less than one step.
+    let span = hi - lo
+    let tenth = if span.is_finite() { span / 10.0 } else { hi / 10.0 - lo / 10.0 }
+    let jump = std.num.max(tenth, input_step(rt.host.doc, n, "range"))
+    let target = match key {
+        "Home" => lo
+        "End" => hi
+        "PageUp" => std.num.min(hi, cur + jump)
+        "PageDown" => std.num.max(lo, cur - jump)
+        _ => return
+    }
+    let next = range_value(rt.host.doc, n, js.num.to_text(target))
+    if next == old { return }
+    HTMLInputElement_set_value(mut rt, n, next) catch { js.Throw { .. } => return }
     if HTMLInputElement_value(rt, n) != old { input_changed(mut rt, n) }
 }
 
