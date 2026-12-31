@@ -44,6 +44,8 @@ priv struct Pre {
     num: u64
     started: bool = false
     loose: bool = false
+    /// A break required only when this marker is actually written.
+    blank_before: bool = false
 }
 
 /// What a break may be. Bigger wins.
@@ -251,6 +253,12 @@ priv fn push_rest_prefix(mut out: std.bytes.Bytes, b: Pre) {
 /// Make the pending break and write the new line's prefixes.
 priv fn begin_line(mut w: Out) {
     if w.any {
+        // Unstarted boxes don't affect spacing unless they gain content on this line.
+        if w.pending < BR_SOFT {
+            for i in w.min_depth..w.boxes.len() {
+                if !w.boxes[i].started && w.boxes[i].blank_before { w.pending = BR_BLANK; break }
+            }
+        }
         w.out.push_byte('\n')
         if w.pending >= BR_SOFT {
             let at = w.out.len()

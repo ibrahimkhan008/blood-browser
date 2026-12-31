@@ -21,7 +21,7 @@ priv struct Frame {
 }
 
 @derive(Copy)
-priv struct ListSt { ordered: bool, num: i64, step: i64, mark: u8, width: u32, some: bool = false }
+priv struct ListSt { ordered: bool, num: i64, step: i64, mark: u8, width: u32, some: bool = false, emitted: bool = false }
 
 /// A definition list: whether an item is open, and what came last.
 @derive(Copy)
@@ -342,9 +342,12 @@ priv fn leave(mut k: Walk, doc: dom.Document, styles: Option<view css.Styles>, f
             brk(mut k.w, BR_BLANK)
         }
         .List => leave_list(mut k)
-        .Item | .SubList => {
-            if f.act is .SubList { leave_list(mut k) }
-            leave_item(mut k.w)
+        .Item => {
+            if leave_item(mut k.w) && k.lists.len() > 0 { k.lists[k.lists.len() - 1].emitted = true }
+        }
+        .SubList => {
+            leave_list(mut k)
+            let _ = leave_item(mut k.w)
         }
         .Note => {
             close_box(mut k.w)
@@ -452,14 +455,16 @@ priv fn close_box(mut w: Out) -> bool {
 
 /// The end of a list item: the next one follows on the next line, or after a blank one when this
 /// one had blank lines in it.
-priv fn leave_item(mut w: Out) {
+priv fn leave_item(mut w: Out) -> bool {
     if !(w.flat is .No) {
         w.bullet = -1
         brk(mut w, BR_LINE)
-        return
+        return false
     }
     let loose = w.over == 0 && w.boxes.len() > 0 && w.boxes[w.boxes.len() - 1].loose
-    if close_box(mut w) { w.pending = if loose { BR_BLANK } else { BR_LINE } }
+    let emitted = close_box(mut w)
+    if emitted { w.pending = if loose { BR_BLANK } else { BR_LINE } }
+    emitted
 }
 
 priv fn in_item(w: Out) -> bool { w.boxes.len() > 0 && w.boxes[w.boxes.len() - 1].kind is .Item }
@@ -540,7 +545,7 @@ priv fn enter_item(mut k: Walk, doc: dom.Document, mut f: Frame) {
     let first = false
     if k.lists.len() > 0 {
         let i = k.lists.len() - 1
-        first = !k.lists[i].some
+        first = !k.lists[i].emitted
         if doc.has_attr(n, base.atom.VALUE) && k.lists[i].ordered { k.lists[i].num = int_attr(doc, n, base.atom.VALUE, k.lists[i].num) }
         ordered = k.lists[i].ordered
         num = k.lists[i].num
@@ -572,11 +577,11 @@ priv fn enter_item(mut k: Walk, doc: dom.Document, mut f: Frame) {
         return
     }
     // Only an ordered list starting at 1 may interrupt a paragraph in GFM.
-    // Use the actual first marker, including a li value override or a reversed list.
-    if first && ordered && num != 1 && in_item(k.w) { brk(mut k.w, BR_BLANK) }
+    // Defer the break until the first marker is written; empty items still advance num.
+    let blank_before = first && ordered && num != 1 && in_item(k.w) && all_started(k.w)
     if k.w.mid || k.w.pending == BR_NONE { brk(mut k.w, BR_LINE) }
     k.w.list_end = std.u64.MAX
-    open_box(mut k.w, Pre { kind: .Item, width, mark, ordered, num: num.to_u64() })
+    open_box(mut k.w, Pre { kind: .Item, width, mark, ordered, num: num.to_u64(), blank_before })
 }
 
 /// Whether a citation, a term or an `<i>` is set in slanted letters: sites often set them upright. `<em>` says what it means.
