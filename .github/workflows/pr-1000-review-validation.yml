@@ -1,0 +1,226 @@
+name: PR 1000 review regression validation
+
+on:
+  push:
+    branches: [validation/pr-1000-review]
+  workflow_dispatch:
+
+concurrency:
+  group: pr-1000-review-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+# Fork PRs run with GitHub's read-only token.  Do not add secrets, caches, or
+# pull_request_target here: this workflow builds and executes PR-controlled code.
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    # Once the unit suite is sharded, the optimized portable build is the
+    # critical path. Use more cores on the existing trusted Jog route only.
+    runs-on: ubuntu-24.04
+    name: Build and integration tests
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # install.sh expects 20 GiB of memory and swap together. Runners that
+      # already have it skip this; others get swap, and the job fails here
+      # rather than forcing an under-provisioned build. Hosted runners have
+      # ample disk, so unlike programs.yml this deletes no runner software.
+      - name: Provision compiler memory
+        shell: bash
+        run: packaging/ci/provision-compiler-memory.sh
+
+      - name: Install build and runtime dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          packaging/ci/install-runner-deps.sh clang lld fonts-liberation binutils
+          docker buildx version
+          node --version
+          python3 --version
+
+      - name: Prepare the portable sysroot, compiler, and Docker builder
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./packaging/glibc/sysroot.sh x64 "$RUNNER_TEMP/sysroot" &
+          sysroot=$!
+          ./install.sh toolchain &
+          compiler=$!
+          docker buildx inspect --bootstrap &
+          builder=$!
+          status=0
+          for task in "$sysroot" "$compiler" "$builder"; do
+            wait "$task" || status=1
+          done
+          exit "$status"
+
+      - name: Build browser
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
+          # Use the repository's glibc sysroot and linker wrapper, matching the
+          # portable Linux release build (glibc 2.28 rather than runner glibc).
+          BLOOD_SYSROOT="$RUNNER_TEMP/sysroot"
+          export BLOOD_SYSROOT
+          BLOOD_CC="$GITHUB_WORKSPACE/packaging/glibc/clang"
+          export BLOOD_CC
+          ./install.sh build
+          test -x "$HOME/.local/bin/blood-browser"
+          "$HOME/.local/bin/blood-browser" version
+
+      - name: Verify issue 960 through the browser CLI
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          from pathlib import Path
+          browser = Path.home() / ".local/bin/blood-browser"
+          html = '<ul><li>First part<ol start="3"><li>Mix</li><li>Bake</li></ol></li></ul>'
+          expected = "- First part\n\n  3. Mix\n  4. Bake\n"
+          actual = subprocess.check_output([str(browser), "markdown", "--html", html], text=True)
+          assert actual == expected, (expected, actual)
+          print("Issue 960 CLI reproduction passed")
+          cases = [
+              ("<ul><li>Outer<ol><li></li><li>Two</li></ol></li></ul>", "- Outer\n\n  2. Two\n"),
+              ("<ul><li>Outer<ol><li> </li><li><span></span></li><li>Three</li></ol></li></ul>", "- Outer\n\n  3. Three\n"),
+              ("<ul><li>Outer<ol start=0><li></li><li>One</li></ol></li></ul>", "- Outer\n  1. One\n"),
+              ("<ul><li>Outer<ol reversed><li></li><li>Two</li><li>One</li></ol></li></ul>", "- Outer\n\n  2. Two\n  1. One\n"),
+          ]
+          for html, expected in cases:
+              actual = subprocess.check_output([str(browser), "markdown", "--html", html], text=True)
+              assert actual == expected, (html, expected, actual)
+          print("PR 1000 empty-item CLI regressions passed (4 cases)")
+          PY
+
+      - name: Browser smoke, native WebDriver, and Docker integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          browser="$HOME/.local/bin/blood-browser"
+          (
+            node tests/smoke/smoke.mjs "$browser" --js
+            node packaging/font-smoke.mjs "$browser"
+            python3 tests/webdriver/native.py "$browser"
+          ) &
+          native=$!
+          (
+            ./packaging/docker/build.sh --x64 "$browser"
+            ./packaging/docker/test.sh blood-browser:test
+          ) &
+          container=$!
+          status=0
+          wait "$native" || status=1
+          wait "$container" || status=1
+          exit "$status"
+
+  validate:
+    # Reserve the wider existing runner for browser-heavy units, not setup
+    # or the lighter package tests. Forks keep the GitHub-hosted runner.
+    runs-on: ubuntu-24.04
+    name: ${{ matrix.lane == 'check' && 'Workspace check' || matrix.lane == 'inventory' && 'Unit test inventory' || format('Unit tests ({0})', matrix.lane) }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep each pool numbered consecutively from 1.
+        lane: [check, inventory, heavy-1, heavy-2, heavy-3, heavy-4, heavy-5, light-1, light-2]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Provision compiler memory
+        shell: bash
+        run: packaging/ci/provision-compiler-memory.sh
+      - name: Install compiler dependencies and Blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          packaging/ci/install-runner-deps.sh clang lld fonts-liberation
+          ./install.sh toolchain
+      - name: Run validation
+        shell: bash
+        env:
+          LANE: ${{ matrix.lane }}
+          MATRIX_JOBS: ${{ strategy.job-total }}
+          HEAVY_SHARDS: 5
+          BLOOD_TEST_COHORT: 1
+          BLOOD_TEST_VM: 1
+          BLOOD_NO_VERDICT_CACHE: 1
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          light_shards=$((MATRIX_JOBS - HEAVY_SHARDS - 2)) # exclude check and inventory
+          # Disposable stores avoid widening native batches to compile
+          # unselected siblings on runners that only execute one shard.
+          unit() {
+            BLOOD_QUERY_V2_COLD=1 python3 packaging/ci/blood_test_shard.py \
+              --heavy-count "$HEAVY_SHARDS" --light-count "$light_shards" "$@"
+          }
+          case "$LANE" in
+            check) blood check ;;
+            inventory)
+              python3 -B packaging/ci/test/blood_test_shard_test.py
+              unit --inventory
+              ;;
+            heavy-*|light-*) unit --shard "$LANE" ;;
+            *) echo "Unknown validation lane: $LANE" >&2; exit 1 ;;
+          esac
+
+  required:
+    name: PR tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [integration, validate, metadata, web]
+    if: always()
+    steps:
+      - name: Require every test gate
+        env:
+          INTEGRATION: ${{ needs.integration.result }}
+          VALIDATE: ${{ needs.validate.result }}
+          METADATA: ${{ needs.metadata.result }}
+          WEB: ${{ needs.web.result }}
+        run: |
+          test "$INTEGRATION" = success
+          test "$VALIDATE" = success
+          test "$METADATA" = success
+          test "$WEB" = success
+
+  metadata:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Test release tooling
+        run: |
+          node --test packaging/publish.test.mjs
+          node packaging/npm/test/windows.mjs
+          packaging/ci/test/provision-compiler-memory.test.sh
+      - name: Validate GitHub community files
+        run: |
+          ruby -e 'require "yaml"; ARGV.each { |path| data = YAML.load_file(path, aliases: true); abort "#{path}: expected a YAML mapping" unless data.is_a?(Hash) }' \
+            .github/ISSUE_TEMPLATE/*.yml .github/dependabot.yml
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run lint
